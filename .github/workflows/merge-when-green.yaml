@@ -1,0 +1,105 @@
+# Auto-merge gate for freebuff-flake (public repo, GitHub-hosted only).
+# No PR code is checked out. Runs with a write token only for same-repo PRs;
+# fork PRs are skipped and their GITHUB_TOKEN is read-only anyway.
+name: merge-when-green
+
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  statuses: read
+  actions: read
+
+concurrency:
+  group: merge-when-green-${{ github.event.pull_request.number || github.event.workflow_run.head_branch || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    name: merge
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Judge the gate and squash-merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR_FROM_EVENT: ${{ github.event.pull_request.number }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          LABEL: ready-to-merge
+          REQUIRED_CHECK: Build freebuff-desktop
+        run: |
+          set -euo pipefail
+          note() { echo "::notice::$*"; }
+          warn() { echo "::warning::$*"; }
+          PRS="$PR_FROM_EVENT"
+          if [[ -z "$PRS" ]]; then
+            if [[ "$EVENT" == workflow_run && "$RUN_EVENT" != pull_request ]]; then
+              note "not a pull_request workflow run"; exit 0
+            fi
+            PRS=$(gh pr list --repo "$GH_REPO" --head "${RUN_BRANCH:-}" --state open --json number --jq '.[0].number // empty')
+          fi
+          if [[ -z "$PRS" ]]; then note "no open PR for event"; exit 0; fi
+
+          for PR in $PRS; do
+            META=$(gh pr view "$PR" --repo "$GH_REPO" \
+              --json state,isDraft,mergeable,labels,headRefOid,isCrossRepository)
+            [[ "$(jq -r .state <<<"$META")" == OPEN ]] || { note "#$PR is not open"; continue; }
+            if ! jq -e --arg l "$LABEL" 'any(.labels[]; .name == $l)' <<<"$META" >/dev/null; then
+              note "#$PR has no $LABEL label; gate closed"; continue
+            fi
+            if [[ "$(jq -r .isDraft <<<"$META")" == true ]]; then
+              warn "#$PR is a draft with $LABEL; removing label"
+              gh pr edit "$PR" --repo "$GH_REPO" --remove-label "$LABEL" || true
+              continue
+            fi
+            if [[ "$(jq -r .isCrossRepository <<<"$META")" == true ]]; then
+              note "#$PR is a fork PR; gate closed"; continue
+            fi
+            SHA=$(jq -r .headRefOid <<<"$META")
+            if [[ -n "${RUN_SHA:-}" && "$RUN_SHA" != "$SHA" ]]; then
+              note "workflow finished for $RUN_SHA but #$PR head is $SHA; newer runs decide"; continue
+            fi
+
+            RUNS=$(gh api --paginate "repos/$GH_REPO/actions/runs?head_sha=$SHA&per_page=100" --jq '.workflow_runs[]' \
+              | jq -s '[.[] | select(.event == "pull_request" and (.path != ".github/workflows/merge-when-green.yaml"))] | group_by(.workflow_id) | map(max_by(.id))')
+            W_PENDING=$(jq -r '[.[] | select(.status != "completed") | "\(.name)=\(.status)"] | join(", ")' <<<"$RUNS")
+            W_FAILED=$(jq -r '[.[] | select(.status == "completed" and (.conclusion | IN("success","neutral","skipped") | not)) | "\(.name)=\(.conclusion)"] | join(", ")' <<<"$RUNS")
+
+            CHECKS=$(gh api --paginate "repos/$GH_REPO/commits/$SHA/check-runs?per_page=100" --jq '.check_runs[]' \
+              | jq -s '[.[] | select(.name != "merge" and .name != "merge-when-green")]')
+            C_PENDING=$(jq -r '[.[] | select(.status != "completed") | "\(.name)=\(.status)"] | join(", ")' <<<"$CHECKS")
+            C_FAILED=$(jq -r '[.[] | select(.status == "completed" and (.conclusion | IN("success","neutral","skipped") | not)) | "\(.name)=\(.conclusion)"] | join(", ")' <<<"$CHECKS")
+            REQ_STATE=$(jq -r --arg n "$REQUIRED_CHECK" '[.[] | select(.name == $n)] | sort_by(.id) | last | if . == null then "missing" elif .status != "completed" then "pending" else (.conclusion // "missing") end' <<<"$CHECKS")
+
+            if [[ -n "$W_FAILED" || -n "$C_FAILED" || "$REQ_STATE" == "failure" || "$REQ_STATE" == "cancelled" || "$REQ_STATE" == "timed_out" || "$REQ_STATE" == "action_required" ]]; then
+              warn "not green on $SHA: workflows=[$W_FAILED] checks=[$C_FAILED] required=${REQ_STATE}; removing $LABEL"
+              gh pr edit "$PR" --repo "$GH_REPO" --remove-label "$LABEL" || true
+              exit 1
+            fi
+            if [[ -n "$W_PENDING" || -n "$C_PENDING" || "$REQ_STATE" != "success" ]]; then
+              note "waiting for checks on $SHA: workflows=[$W_PENDING] checks=[$C_PENDING] required=${REQ_STATE}"; exit 0
+            fi
+            MERGEABLE=$(jq -r .mergeable <<<"$META")
+            if [[ "$MERGEABLE" != MERGEABLE ]]; then
+              note "#$PR mergeable=$MERGEABLE; gate waits"; exit 0
+            fi
+            echo "Gate open on #$PR at $SHA; squashing."
+            gh pr merge "$PR" --repo "$GH_REPO" --squash --match-head-commit "$SHA" --delete-branch
+          done
